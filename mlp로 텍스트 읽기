@@ -60,29 +60,50 @@ def train_mlp(X, hidden, epochs, lr, show=True):
 model = train_mlp(X, 64, 20, 0.005)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
 
+#은닉층의 개수를 늘리면 정확도가 높아질 것이라 예상.
+
 #hidden *2 99, 97, 96
 model = train_mlp(X, 128, 20, 0.005)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#모든 정확도가 2%p 높아짐.
+
+#학습 횟수를 2배까지 늘려도 과적합은 발생하지 않을 거라 예상.
 
 #epoch *2 100, 97, 96
 model = train_mlp(X, 64, 20, 0.005)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
 
+#학습 정확도는 100% 달하게 되었는데, 은닉층 2배와 비슷한 정도로 정확도가 상승.
+
+#학습률 증가는 자체는 별로 도움이 안 될 거라고 예상.
+
 #lr *2 99, 96, 95
 model = train_mlp(X, 64, 20, 0.01)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#1~2%p 정도 정확도가 상승함. 기본 epoch수가 낮아 학습 횟수가 부족하다 볼 소지 있음.
+
+#그래서 epoch 수를 10배로 늘려봄.
 
 #epoch *10 98, 96, 96
 model = train_mlp(X, 64, 200, 0.005)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
 
+#테스트 정확도가 3%p 정도 상승. 다만 학습 정확도는 올라가지 않음.
+
 #lr *10 99, 97, 92(below unchanged)
 model = train_mlp(X, 64, 20, 0.05)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
 
+#학습률을 10배로 늘렸더니 수정하지 않았을 때보다 정확도가 낮아짐.
+
 #hidden *10 ta:97
 model = train_mlp(X, 640, 20, 0.005)
 print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#은닉층을 10배로 늘렸더니 테스트 정확도가 97%까지 올라감. 다만 경제적인 선택은 아닌듯.
+#가장 높은 테스트 정확도를 가진 은닉층 10배 모델의 오답을 확인함.
 
 with torch.no_grad():
     predictions = model(X[test_idx]).argmax(dim=1)
@@ -105,3 +126,7 @@ for ax, idx in zip(axes, wrong_idx):
     ax.axis("off")
 
 plt.show()
+
+#1, 5의 경우 사람이 봐도 헷갈릴만큼 글씨가 뭉게져 있었음.
+#오답 8개를 추출하였는데, 정답 8을 못맞히거나 8이라 답해 틀린 경우가 6개였음.
+#특히 정답이 9인 경우인 오답이 많았음. 사람이 보기에는 명백해 보이는데, 동그란 부분이나 연속된 부분에 약한듯.
