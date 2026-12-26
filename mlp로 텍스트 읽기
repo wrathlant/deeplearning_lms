@@ -1,0 +1,107 @@
+## reading image by Multi Layer Perceptron
+
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+from sklearn.datasets import load_digits
+
+digits = load_digits()
+
+
+X = torch.tensor(digits.images.reshape(-1, 64) / 16, dtype=torch.float32)
+#images
+
+y = torch.tensor(digits.target, dtype=torch.long)
+#target label
+
+order = torch.randperm(len(X), generator=torch.Generator().manual_seed(0))
+
+train_idx, val_idx, test_idx = order[:1200], order[1200:1500], order[1500:]
+print(f"학습 : {len(train_idx)}장, 검증 : {len(val_idx)}장, 테스트 : {len(test_idx)}장")
+#1200 pics(train), 300 pics(validation), 297 pics(test).
+
+def accuracy(model, X, y):
+    with torch.no_grad():
+        
+        return (model(X).argmax(dim=1) == y).float().mean().item()
+
+def train_mlp(X, hidden, epochs, lr, show=True):
+    
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(64, hidden), nn.ReLU(), nn.Linear(hidden, 10))
+    
+    criterion = nn.CrossEntropyLoss()
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    for epoch in range(1, epochs + 1):
+        
+        shuffled = train_idx[torch.randperm(len(train_idx))]
+
+        for batch in shuffled.split(32):
+            
+            loss = criterion(model(X[batch]), y[batch])  
+            optimizer.zero_grad()
+            loss.backward()                             
+            optimizer.step()                            
+            
+        if show and epoch % 5 == 0:
+            print(f"에포크 {epoch:2} | 학습 정확도 : {accuracy(model, X[train_idx], y[train_idx]):.1%}"
+                  f" | 검증 정확도 : {accuracy(model, X[val_idx], y[val_idx]):.1%}")
+
+    print(f"\nHIDDEN: {hidden}")
+    print(f"EPOCHS: {epochs}")
+    print(f"LEARNING_RATE: {lr}")
+    
+    return model
+
+#unchanged la:98, va:95, ta:93 (learning_accuracy, validation_accuracy, test_accuracy)
+model = train_mlp(X, 64, 20, 0.005)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#hidden *2 99, 97, 96
+model = train_mlp(X, 128, 20, 0.005)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#epoch *2 100, 97, 96
+model = train_mlp(X, 64, 20, 0.005)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#lr *2 99, 96, 95
+model = train_mlp(X, 64, 20, 0.01)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#epoch *10 98, 96, 96
+model = train_mlp(X, 64, 200, 0.005)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#lr *10 99, 97, 92(below unchanged)
+model = train_mlp(X, 64, 20, 0.05)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+#hidden *10 ta:97
+model = train_mlp(X, 640, 20, 0.005)
+print(f"테스트 정확도 : {accuracy(model, X[test_idx], y[test_idx]):.1%}")
+
+with torch.no_grad():
+    predictions = model(X[test_idx]).argmax(dim=1)
+
+wrong = predictions != y[test_idx]
+
+wrong_idx = test_idx[wrong]
+
+print(f"테스트 이미지 : {len(test_idx)}장")
+print(f"틀린 이미지 : {len(wrong_idx)}장")
+
+fig, axes = plt.subplots(1, min(8, len(wrong_idx)), figsize=(12, 2))
+
+if len(wrong_idx) == 1:
+    axes = [axes]
+
+for ax, idx in zip(axes, wrong_idx):
+    ax.imshow(digits.images[idx], cmap="gray_r")
+    ax.set_title(f"target: {y[idx].item()}\npreditction: {model(X[idx:idx+1]).argmax(dim=1).item()}")
+    ax.axis("off")
+
+plt.show()
