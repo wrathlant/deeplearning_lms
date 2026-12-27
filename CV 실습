@@ -623,3 +623,66 @@ for path in image_paths:
     for p, i in zip(top.values, top.indices):
         print(f"{class_names[i]:28} | {p:.1%}")
 
+#복잡한 할로윈 의상을 입은 동물들은 그 윤곽이 불분명해지므로 정확도가 낮아질 거라 에상했다.
+#한편 같은 종의 많은 동물들이 있을 때도, 같은 특징의 반복에 모델의 정확성이 낮아질 거라 예상했다.
+
+#핏불테리어의 경우 재패니즈 친 20.4%, 미니어처 핀셔 15.6%, 핏불테리어 15.5% 로 오답이었다.
+#시바의 경우 시바 42.8%, 잉글리시 코커스페니얼 12%, 그레이트 피러니즈 6.8%로 정답이었다.
+#비글의 경우 비글 74.3%, 바셋하운드 4.1%, 시바 3.5%로 확신있게 정답을 맞췄다.
+
+#바셋하운드의 경우 잉글리시 세터 15.6%, 뱅갈 10.6%, 잉글리시 코커스페니얼 8.8%로 정답이 포함되지 않았다.
+#잉글리시 세터는 77%, 잉글리스 코커스페니얼 22.6%, 바셋하운드 0.1%로 확신있게 정답을 맞췄다.
+#재패니즈 친은 재패니즈 친 26.5%, 사모예드 12.8%, 포메라니안 5.6%로 확신은 없었으나 정답을 맞췄다.
+
+#모든 조건에서 3문제 중 2문제를 맞췄다. 정답을 맞춘 2개의 경우 중 하나는 자신있게 맞췄다.
+#오답을 살펴보니 '앉아' 자세 즉 가슴을 펴고 다리르 접은 자세가 아닌 경우가 많았다.
+#윤곽선 보다는 오히려 역동적인 자세나 아무렇게나 서 있는 자세를 모델은 어려워하는 것 같다.
+#잉글리시 세터의 경우 많은 강아지들이 있었으나 정형적 자세로 앉아 있어서 쉽게 답을 맞힌 듯하다.
+
+#아예 답을 찾지 못한 바셋하운드 사진의 경우, 사람들도 여럿 등장하고 바셋하운드도 배경에 잘 섞여서 그런 것 같다.
+
+#예상과 달리 윤곽선이나 경계 같은 건 모델의 예측정확도에 중대한 영향은 없는 듯하다.
+#오히려 강아지의 가장 큰 특징인 얼굴 부분이 모델의 예측에 중요한 역할을 한 것으로 추측된다.
+#핏불테리어의 경우 얼굴이 다 드러나긴 했지만 털색과 비슷한 가발부분이 모델의 예측을 저해한 것으로 생각된다.
+
+# 핏불테리어 이미지의 Feature map 확인
+
+path = "costume_pitbullterrier.jpg"
+
+if Path(path).exists():
+    sample_img = transform(Image.open(path).convert("RGB"))
+
+    # Feature map 추출
+    maps = get_feature_maps(model, sample_img)
+
+    # 원본 이미지 출력
+    plt.figure(figsize=(4, 4))
+    imshow(sample_img, plt.gca())
+    plt.title("Costume Pitbull Terrier")
+    plt.axis("off")
+    plt.show()
+
+    # 선택한 합성곱 특징 맵 출력
+    chosen = [0, 3, 6, 9, 12]
+    fig, axs = plt.subplots(
+        len(chosen), 8,
+        figsize=(16, 2.1 * len(chosen))
+    )
+
+    for row, layer in zip(axs, chosen):
+        for i, ax in enumerate(row):
+            ax.imshow(maps[layer][i], cmap="viridis")
+            ax.axis("off")
+
+        row[0].set_title(
+            f"conv {layer + 1}: {maps[layer].shape[0]} maps, "
+            f"{maps[layer].shape[1]}x{maps[layer].shape[2]}",
+            loc="left"
+        )
+
+    plt.tight_layout()
+    plt.show()
+
+else:
+    print("can't find photo.")
+
