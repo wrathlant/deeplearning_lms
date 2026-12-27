@@ -1,0 +1,113 @@
+#텍스트 다루기 단어사전 실습
+
+%pip install python-mecab-ko
+import pandas as pd
+from mecab import MeCab
+
+url = "https://raw.githubusercontent.com/e9t/nsmc/master/ratings_train.txt"
+df = pd.read_csv(url, delimiter='\t')
+
+mecab = MeCab()
+morphs = mecab.morphs
+
+sample = df['document'][0]
+print("원문 :", sample)
+print(morphs(sample))
+
+#Q1.
+def preprocessor(text):
+    if pd.isnull(text):
+        return ""
+
+    tokens = morphs(text)
+
+    return tokens
+
+df['clean_document'] = df['document'].apply(preprocessor)
+
+#Q2.
+preprocessor(sample)
+
+#Q3.
+from collections import Counter
+
+tokens = []
+
+for review in df['clean_document']:
+    tokens.extend(review)
+
+freq = Counter(tokens)
+print("서로 다른 토큰 수(V):", len(freq))
+
+print("\n빈도 상위 30개:")
+for w, c in freq.most_common(30):
+    print(f"토큰 : {w:<7} 등장 횟수 : {c:>4,}")
+
+sorted_token = sorted(freq, key=lambda w: (-freq[w], w))
+sorted_token[:30]
+
+vocab_size = 8000
+
+special_token = ["[PAD]", "[UNK]", "[SOS]", "[EOS]"]
+
+vocab_list = special_token + sorted_token[:vocab_size - 4]
+
+print("최종 단어사전 크기:", len(vocab_list))
+print("앞 12개 항목:", vocab_list[:12]) # [PAD], [UNK], [SOS], [EOS]가 등록되어야합니다.
+
+word2id = {w: i for i, w in enumerate(vocab_list)}
+id2word = {i: w for w, i in word2id.items()}
+
+#Q4.
+sentence = "이거 진짜 너무 재미있는데?" #변수이름을 sample에서 sentence로 바꿨습니다.
+
+tokens = morphs(sentence)
+encoded = [word2id.get(token, word2id["[UNK]"]) for token in tokens]
+
+print("원문:", sentence)
+print("토큰화 결과:", tokens)
+print("인코딩 결과:", encoded)
+
+decoded = [id2word[idx] for idx in encoded]
+decoded_sentence = " ".join(decoded)
+
+print("디코딩 토큰:", decoded)
+print("디코딩 문장:", decoded_sentence)
+
+#Q4-1. [UNK]가 얼마나 나오는지 확인하기 위해 무작위 100개 인코딩, 디코딩.
+import random
+
+# 시드 선택
+random.seed(42)
+
+# 무작위 리뷰 100개 선택
+random_reviews = random.sample(
+    df['document'].dropna().tolist(), 100
+)
+
+unk_count = 0
+total_count = 0
+
+for review in random_reviews:
+    tokens = morphs(review)
+
+    encoded = [
+        word2id.get(token, word2id["[UNK]"])
+        for token in tokens
+    ]
+
+    unk_count += encoded.count(word2id["[UNK]"])
+    total_count += len(encoded)
+
+    decoded = [id2word[idx] for idx in encoded]
+
+# 아래 코드를 실행하면 인코딩, 디코딩 내용을 확인할 수 있습니다. 
+#    print("인코딩:", encoded)
+#    print("디코딩:", " ".join(decoded))
+#    print("-" * 50)
+
+print("전체 토큰 수:", total_count)
+print("UNK 개수:", unk_count)
+print("UNK 비율:", f"{unk_count / total_count:.2%}")
+
+# 랜덤시드 42에서 실행결과는 전체토큰수 1852에 대해 [UNK]는 70개 등장하였고, 그 비율은 3.78%입니다. 
