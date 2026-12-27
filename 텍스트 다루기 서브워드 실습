@@ -1,0 +1,61 @@
+#텍스트 다루기 서브워드 실습과제
+
+#1 prepare movie_review texts data
+import os
+import requests
+
+url = "https://raw.githubusercontent.com/e9t/nsmc/master/ratings_train.txt"
+response = requests.get(url)
+
+with open("corpus.txt", "wb") as f:
+    f.write(response.content)
+
+print("다운로드 완료" if os.path.exists("corpus.txt") else "파일을 찾을 수 없음")
+
+#2
+import sentencepiece as spm
+
+spm.SentencePieceTrainer.train(
+    input='corpus.txt',
+    model_prefix='corpus_spm',
+    vocab_size=5000
+)
+
+vocab_file = 'corpus_spm.vocab'
+
+#3
+with open(vocab_file, 'r', encoding='utf-8') as f:
+    vocab_list = f.readlines()
+
+print("상위 10개의 subword:")
+for i in range(10):
+    subword = vocab_list[i].split('\t')[0]
+    print(f"{i}: {subword}")
+
+#4
+
+# load trained sentencepiece model
+sp = spm.SentencePieceProcessor()
+sp.load('corpus_spm.model')
+
+# tokenize and indexing sample sentence
+sentence = "아 영화재미있다."
+
+# transform sentence into subword token
+tokens = sp.encode_as_pieces(sentence)
+print("토큰화된 결과:", tokens)
+
+# transform subword token into index(number) :encode
+token_ids = sp.encode_as_ids(sentence)
+print("숫자로 변환된 결과:", token_ids)
+
+# transform index into subword token :decode
+decoded_sentence = sp.decode_ids(token_ids)
+print("복원된 문장:", decoded_sentence)
+
+#사용한 방식은 유니그램 방식이다. 서브워드 후보 중 확률 모델을 기반으로 단어를 분할하는 방식.
+#한국어는 교착어로 어순이 상대적으로 자유롭고 어미의 활용이 많으므로, 유니그램 방식이 적절하다 생각했다.
+#영어의 경우 고립어로 어순의 제한이 강하고 변형이 한국어나 일본어만큼 강하진 않으므로 BPE 방식의 강점이 돋보일 것이다.
+#특히 이모지의 사용이 늘어나는 현대의 인터넛 언어습관을 고려할 때(인공지능 조차도 적극적으로 사용한다),
+#언어나 기호에 대해 일관적으로 적용가능한 BPE 방식이 더 효과적일 것이다.
+#다만 전술한 이유로 이 실습에선 유니그램을 사용하였다.
