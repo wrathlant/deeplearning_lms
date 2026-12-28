@@ -1,0 +1,290 @@
+#LSTM practice
+
+#1 importing modules
+import math
+import os
+import random
+import time
+from collections import Counter
+
+import nltk
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
+
+#2 loading brown corpus
+if "word_test_ids" not in globals():
+    from nltk.corpus import brown
+
+    nltk.download("brown", quiet=True)
+    word_sents = [[w.lower() for w in s] for s in brown.sents()] #get and make lowercase
+    random.seed(0)
+    random.shuffle(word_sents)
+    n_test = len(word_sents) // 10 #test_data = 10%
+    word_train, word_test = word_sents[n_test:], word_sents[:n_test]
+
+    word_counts = Counter(w for sent in word_train for w in sent)
+
+    #vocab
+    word_vocab = ["<unk>", "<s>", "</s>"] + [w for w, _ in word_counts.most_common(10000)]
+
+    #mapping
+    word_idx = {w: i for i, w in enumerate(word_vocab)}
+
+    def encode_words(sent):
+        return torch.tensor([word_idx["<s>"]] + [word_idx.get(w, word_idx["<unk>"]) for w in sent] + [word_idx["</s>"]])
+
+    word_train_ids = [encode_words(s) for s in word_train]
+    word_test_ids = [encode_words(s) for s in word_test]
+
+
+#device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+#2-1 changed code to adapt local setting
+
+device = torch.device(
+    "cuda" if torch.cuda.is_available()
+    else "mps" if torch.backends.mps.is_available()
+    else "cpu"
+)
+
+print("현재 연산 장치:", device)
+
+#3 generate batch data
+def word_batches(data, batch_size, shuffle=False):
+    order = list(range(len(data)))
+    if shuffle:
+        random.shuffle(order)
+    for i in range(0, len(order), batch_size):
+        padded = pad_sequence([data[j] for j in order[i:i + batch_size]], batch_first=True, padding_value=-100)
+
+        #target shifting
+        yield padded[:, :-1].clamp(min=0), padded[:, 1:]
+
+#4 PLM
+class WordLM(nn.Module):
+    def __init__(self, vocab_size, embed_dim=128, hidden_dim=256, dropout=0.3, cell=nn.RNN):
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, embed_dim) #index to imbedded vector, dim=128
+        self.rnn = cell(embed_dim, hidden_dim, batch_first=True) #arg cell can be, RNN, LSTM, GRU
+        self.drop = nn.Dropout(dropout) #dropout = 30%. randomly deactivate 30% input
+        self.out = nn.Linear(hidden_dim, vocab_size) #output into Vocab sized vector. returns Logits
+
+    def forward(self, x, state=None):
+        h, state = self.rnn(self.drop(self.embed(x)), state)
+        return self.out(self.drop(h)), state
+
+#5 Perplexity
+@torch.no_grad() #no grad update while evaluation
+def word_ppl(model, data):
+    model.eval()
+    nll, n = 0.0, 0 #nll = total of Negative Log Likelihood
+    for x, y in word_batches(data, 64):
+        x, y = x.to(device), y.to(device)
+        logits, _ = model(x)
+        nll += F.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=-100, reduction="sum").item()
+        n += (y != -100).sum().item()
+    model.train()
+    return math.exp(nll / n)
+
+#6 device check
+if device != "cpu":
+    word_config = dict(embed_dim=128, hidden_dim=256)
+    word_epochs = 8
+else:
+    word_config = dict(embed_dim=64, hidden_dim=128)
+    word_epochs = 3
+
+#7 generating model. cell = nn.LSTM
+def train_word_lm(cell, path, retrain=False, embed_dim=128, hidden_dim=256, dropout=0.3, word_epochs=8):
+    
+    torch.manual_seed(0)
+    random.seed(0)
+    
+    model = WordLM(len(word_vocab), embed_dim=embed_dim, hidden_dim=hidden_dim, dropout=dropout, cell=cell).to(device)
+    print(f"{cell.__name__} : 파라미터 {sum(p.numel() for p in model.parameters()):,}개")
+
+    #loading trained model
+    if os.path.exists(path) and not retrain:
+        model.load_state_dict(torch.load(path, map_location=device))
+        print("저장된 모델을 불러왔습니다.")
+        return model
+
+    #train model
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    start = time.perf_counter()
+    
+    for epoch in range(1, word_epochs + 1):
+        for x, y in word_batches(word_train_ids, 64, shuffle=True):
+            x, y = x.to(device), y.to(device)
+            logits, _ = model(x)
+            loss = F.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=-100)
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+        print(f"epoch {epoch} | 확인용 perplexity {word_ppl(model, word_test_ids):.1f} ({time.perf_counter() - start:.0f}초)")
+    torch.save(model.state_dict(), path)
+    
+    return model
+
+#8 perplexity comparison by change of context window
+@torch.no_grad()
+def ppl_with_context(model, n, max_context=16):
+    """바로 앞 단어 n개만 보여 주고 다음 단어를 맞히게 합니다"""
+    xs, ys = [], []
+    for ids in word_test_ids:
+        for t in range(max_context, len(ids) - 1):
+            xs.append(torch.cat([ids[:1], ids[t - n + 1:t + 1]])) # <s> + 앞 단어 n개
+            ys.append(ids[t + 1])
+    xs, ys = torch.stack(xs), torch.stack(ys)
+    model.eval()
+    nll = 0.0
+    for i in range(0, len(ys), 1024):
+        x, y = xs[i:i + 1024], ys[i:i + 1024]
+        x, y = x.to(device), y.to(device)
+        logits, _ = model(x)
+        nll += F.cross_entropy(logits[:, -1], y, reduction="sum").item()
+    model.train()
+    return math.exp(nll / len(ys))
+
+#9 sentence generator with temperature(tau)
+@torch.no_grad()
+def generate_words(model, prompt, temperature=0.7, max_words=25):
+    model.eval()
+    words = prompt.split()
+    logits, state = model(encode_words(words)[None, :-1].to(device))
+    for _ in range(max_words):
+        scores = logits[0, -1] / temperature
+        scores[word_idx["<unk>"]] = -float("inf") # <unk>는 뽑지 않음
+        next_id = torch.multinomial(torch.softmax(scores, dim=-1), 1).item()
+        if next_id == word_idx["</s>"]:
+            break
+        words.append(word_vocab[next_id])
+        logits, state = model(torch.tensor([[next_id]], device=device), state)
+    model.train()
+    return " ".join(words)
+
+#10 model learning and check
+word_lstm = train_word_lm(
+    nn.LSTM,
+    f"word_lstm_{device}.pt",
+    retrain=True,
+    **word_config,
+    word_epochs=word_epochs
+)
+
+word_rnn = train_word_lm(
+    nn.RNN,
+    f"word_rnn_{device}.pt",
+    retrain=True,
+    **word_config,
+    word_epochs=word_epochs
+)
+
+#11 compare RNN and LSTM
+#초기 파라미터와 perplexity를 비교하고, 은닉층, 임베딩층, 드롭아웃, 에포크를 변경하며 결과를 측정.
+#수행결과는 메모장에 저장하여 업로드하였음.
+
+print("\n===== RNN vs LSTM =====")
+
+for name, model in [("RNN", word_rnn), ("LSTM", word_lstm)]:
+    print(f"\n{name}")
+    print(f"Perplexity: {word_ppl(model, word_test_ids):.2f}")
+    print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
+
+# hidden_dim
+for h in [128, 256, 512]:
+    print(f"\n===== hidden_dim = {h} =====")
+
+    word_lstm = train_word_lm(
+        nn.LSTM,
+        f"lstm_hidden{h}_{device}.pt",
+        retrain=True,
+        hidden_dim=h,
+        **{"embed_dim": word_config["embed_dim"]},
+        dropout=0.3,
+        word_epochs=word_epochs
+    )
+
+    word_rnn = train_word_lm(
+        nn.RNN,
+        f"rnn_hidden{h}_{device}.pt",
+        retrain=True,
+        hidden_dim=h,
+        embed_dim=word_config["embed_dim"],
+        dropout=0.3,
+        word_epochs=word_epochs
+    )
+# embed_dim
+for e in [64, 128, 256]:
+    print(f"\n===== embed_dim = {e} =====")
+
+    word_lstm = train_word_lm(
+        nn.LSTM,
+        f"lstm_embed{e}_{device}.pt",
+        retrain=True,
+        embed_dim=e,
+        hidden_dim=word_config["hidden_dim"],
+        dropout=0.3,
+        word_epochs=word_epochs
+    )
+
+    word_rnn = train_word_lm(
+        nn.RNN,
+        f"rnn_embed{e}_{device}.pt",
+        retrain=True,
+        embed_dim=e,
+        hidden_dim=word_config["hidden_dim"],
+        dropout=0.3,
+        word_epochs=word_epochs
+    )
+
+
+# dropout
+for d in [0.1, 0.3, 0.5]:
+    print(f"\n===== dropout = {d} =====")
+
+    word_lstm = train_word_lm(
+        nn.LSTM,
+        f"lstm_dropout{d}_{device}.pt",
+        retrain=True,
+        embed_dim=word_config["embed_dim"],
+        hidden_dim=word_config["hidden_dim"],
+        dropout=d,
+        word_epochs=word_epochs
+    )
+
+    word_rnn = train_word_lm(
+        nn.RNN,
+        f"rnn_dropout{d}_{device}.pt",
+        retrain=True,
+        embed_dim=word_config["embed_dim"],
+        hidden_dim=word_config["hidden_dim"],
+        dropout=d,
+        word_epochs=word_epochs
+    )
+
+# epochs
+for ep in [3, 5, 8, 10]:
+    print(f"\n===== word_epochs = {ep} =====")
+
+    word_lstm = train_word_lm(
+        nn.LSTM,
+        f"lstm_epochs{ep}_{device}.pt",
+        retrain=True,
+        embed_dim=word_config["embed_dim"],
+        hidden_dim=word_config["hidden_dim"],
+        dropout=0.3,
+        word_epochs=ep
+    )
+
+    word_rnn = train_word_lm(
+        nn.RNN,
+        f"rnn_epochs{ep}_{device}.pt",
+        retrain=True,
+        embed_dim=word_config["embed_dim"],
+        hidden_dim=word_config["hidden_dim"],
+        dropout=0.3,
+        word_epochs=ep
+    )
