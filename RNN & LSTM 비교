@@ -184,7 +184,8 @@ word_rnn = train_word_lm(
 
 #11 compare RNN and LSTM
 #초기 파라미터와 perplexity를 비교하고, 은닉층, 임베딩층, 드롭아웃, 에포크를 변경하며 결과를 측정.
-#수행결과는 메모장에 저장하여 업로드하였음.
+#수행결과는 perplexity와 학습시간을 y축, 에포크를 x축으로 한 그래프로 나타내 5장의 png파일로 업로드.
+#예측과 결과분석은 txt파일로 저장하여 업로드.
 
 print("\n===== RNN vs LSTM =====")
 
