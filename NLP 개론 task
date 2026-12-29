@@ -1,0 +1,220 @@
+#NLP introduction practice
+#입력 : 식당리뷰를 분석하여, 내용을 맛, 가격, 서비스 측면에서 분석하고
+#출력 : 그 결과를 바탕으로 특정 사용자(가중치 설정)에 대한 추천 정도를 출력.
+#rule-based classification
+
+import re
+
+#aspect(taste, price, service) extraction
+def extract_aspects(text):
+    aspect_words = {
+        "맛": [
+            "맛", "맛있", "맛없", "싱겁", "짜",
+            "훌륭", "고소", "바삭", "비리",
+            "끝내", "무난", "참기름", "엉망",
+            "양무침", "김치찌개", "순두부찌개",
+            "제육덮밥", "오징어덮밥", "식사류",
+            "음식", "메뉴", "카레"
+        ],
+
+        "가격": [
+            "가격", "가성비", "싸", "비싸",
+            "저렴", "부담없이", "부담 없이"
+        ],
+
+        "서비스": [
+            "서비스", "친절", "불친절",
+            "인심", "후덕", "직원", "사장"
+        ]
+    }
+
+    aspects = {}
+
+    for aspect, words in aspect_words.items():
+        found = [word for word in words if word in text]
+
+        if found:
+            aspects[aspect] = found
+
+    return aspects
+
+#analyze sentiment(good or bad) of aspect
+def analyze_sentiment(text, aspects):
+
+    positive_words = [
+        "맛있", "훌륭", "고소", "바삭", "끝내",
+        "친절", "후덕", "인심", "저렴", "싸",
+        "가성비", "좋"
+    ]
+
+    negative_words = [
+        "맛없", "싱겁", "짜", "비리", "불친절",
+        "비싸", "엉망", "최악", "싫", "차갑"
+    ]
+
+    neutral_words = [
+        "무난", "보통", "그냥", "일반"
+    ]
+
+    # split into sentence
+    sentences = re.split(r"[.!?。]+", text)
+
+    sentiments = {}
+
+    for aspect, keywords in aspects.items():
+
+        scores = []
+
+        for sentence in sentences:
+
+            # 해당 Aspect가 등장하는 문장인지 확인
+            if not any(keyword in sentence for keyword in keywords):
+                continue
+
+            score = 0
+
+            for word in positive_words:
+                if word in sentence:
+                    score += 1
+
+            for word in negative_words:
+                if word in sentence:
+                    score -= 1
+
+            if score > 0:
+                scores.append(1)
+
+            elif score < 0:
+                scores.append(0)
+
+            elif any(word in sentence for word in neutral_words):
+                scores.append(0.5)
+
+        if scores:
+            sentiments[aspect] = round(
+                sum(scores) / len(scores), 2
+            )
+
+    return sentiments
+    
+def calculate_score(sentiments, weights):
+
+    #initialize numer/denom
+    numerator = 0
+    denominator = 0
+
+    for aspect, sentiment in sentiments.items():
+
+        #exclude not_weighted aspect elements
+        if aspect not in weights:
+            continue
+
+        numerator += weights[aspect] * sentiment
+        denominator += weights[aspect]
+
+    if denominator == 0: #no base for score calculation
+        return None
+
+    return round(numerator / denominator, 3) #weighted average
+
+def solve(text, weights):
+    aspects = extract_aspects(text)
+    sentiments = analyze_sentiment(text, aspects)
+    score = calculate_score(sentiments, weights)
+    recommendation = classify_recommendation(score)
+
+    #checking progress
+    print("추출된 Aspect:", aspects)
+    print("감성 분석:", sentiments)
+    print("추천 점수:", score)
+
+    return {
+        "aspects": aspects,
+        "sentiments": sentiments,
+        "score": score,
+        "recommendation": recommendation
+    }
+
+def classify_recommendation(score):
+
+    if score is None:
+        return "판단 불가"
+
+    elif score >= 0.6:
+        return "추천"
+
+    else:
+        return "비추천"
+
+#추천정도 계산을 위한 사용자 가중치
+weights = {
+    "맛": 0.5,
+    "가격": 0.3,
+    "서비스": 0.2
+}
+ 
+my_tests = {
+    "기본": [
+        ("맛있게 먹었습니다", "있음"),
+        ("솔직히 무슨 메뉴 시키든 다 맛있음", "있음"),
+        ("가성비 최고의 노포 맛집 찐맛집!!", "있음"),      
+        ("평점이 5점이라 갔는데 기대치가 너무 높았나봅니다 제육덮밥, 오징어덮밥 먹었는데 심하게 싱거웠습니다.. 한마디로 맛이 없었어요 오래된 가게라 위생, 서비스는 큰 기대가 없었지만 제가 먹었던 메뉴는 맛 또한 없었네요 .. 다신 안갈듯 합니다.","없음"),
+        ("솔직히 무슨 메뉴 시키든 다 맛없음", "없음") #맛있음 -> 맛없음
+        ],
+    
+    "혼합": [
+        ("맛은 있습니다. 뭔가 깨끗하고 깔끔한 걸 원한다면 비추천입니다", "없음"),
+        ("고등어구이는 비린내 없이 바삭하고 고소하게 구워져서 맛있었어요. 밑반찬은 좀 오래된 느낌이 없잖아 있습니다. 위생은 다소 아쉽네요","있음"),
+        ("내장류는 훌륭한데 식사류는 엉망이 되었음. 순두부찌개는 참기름 범벅","없음"),
+        ("가게가 그리 깨끗하다는 느낌은 없지만 큰 부담없이 한 끼 식사를 하거나 술 한 잔 하기에 적당한 식당","있음"),
+        ("맛은 있습니다. 뭔가 깨끗하고 깔끔한 걸 원한다면 추천입니다", "있음") #추천 -> 비추천
+        ],
+
+    "다른 표현": [
+        ("캬.. 가격이 모든걸 지배한다", "있음"),
+        ("양무침 끝내줍니다~^^* 츄릅", "있음"),
+        ("노포집 주인분들의 후덕한 인심 내장무침(양무침) 홍어무침과 수육 술집보다는 밥집에 가까운듯","있음"),
+        ("콩비지찌개 무난, 위생은 어느정도 포기허세요. 김치찌개 너무 싱거움.","없음"),
+        ("콩비지찌개 무난, 위생은 어느정도 포기허세요. 김치찌개 너무 훌륭함.","있음") #싱거움 -> 훌륭함
+        ],
+    
+    "부정 표현": [
+        ("별로 기대는 없었는데, 나쁘지 않네요","있음"),
+        ("막 엄청 싸지도 않네요. 추천은 못하겠습니다","없음"),
+        ("진짜 맛있다 이건 아닌데, 가성비 압살입니다","있음"),
+        ("한적할 때 갔어요. 근데 카레가 차갑게 나오는 건 좀 아니지 않나 싶어요","없음"),
+        ("막 엄청 싸지도 않네요. 비추천은 못하겠습니다","있음") #추천 -> 비추천. 어색한 문장.
+        ]
+}
+
+for ability, cases in my_tests.items():
+    results = []
+
+    for text, answer in cases:
+        output = solve(text, weights)
+
+        score = output["score"]
+        recommendation = output["recommendation"]
+
+        if recommendation == "판단 불가":
+            result = "판단 불가"
+        elif recommendation == "추천":
+            result = "있음"
+        else:
+            result = "없음"
+
+        results.append((text, result, answer))
+
+    correct = sum(
+        result == answer
+        for _, result, answer in results
+    )
+
+    print(f"{ability} : {correct} / {len(cases)}")
+
+    for text, result, answer in results:
+        if result != answer:
+            print(
+                f"    틀림 | {text} | "
+                f"결과 : {result} | 정답 : {answer}"
+            )
