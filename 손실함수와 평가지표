@@ -209,19 +209,18 @@ def run(loader, seeds=5, **kw):
 def show(name, r):
     print(f"{name:<14} | 정확도 {r[0]:.3f} | 정밀도 {r[1]:.3f} | 재현율 {r[2]:.3f} | F1 {r[3]:.3f} | AUC {r[4]:.3f} | 실제 클래스 1에서의 평균 예측 확률 {r[5]:.2f}")
 
-#4 compare 3 kinds of loss
-
-    #BCE
+#4 compare 3 kinds of losses
+#BCE
 result_bce = run(imb_loader)
 
-    #Weighted BCE
+#Weighted BCE
 result_weighted_bce = run(
     imb_loader,
     loss_name="bce",
-    pos_weight=5.0
+    pos_weight=5.0 #이 가중치 값을 바꾸어 변화를 추적해 볼 수 있다. 3으로 바꿨을 땐 지표가 낮아졌다.
 )
 
-    #Focal Loss
+#Focal Loss
 result_focal = run(
     imb_loader,
     loss_name="focal",
@@ -229,9 +228,7 @@ result_focal = run(
     focal_alpha=0.75
 )
 
-    #Result Comparison
-
-  #call run & show def
+#Result Comparison
 show("BCE", result_bce)
 show("Weighted BCE", result_weighted_bce)
 show("Focal Loss", result_focal)
