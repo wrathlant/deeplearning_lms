@@ -1,0 +1,237 @@
+#compare 3 kinds of losses
+import numpy as np
+import math
+import matplotlib.pyplot as plt
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (confusion_matrix, precision_score, recall_score, f1_score,
+                             roc_auc_score, roc_curve, precision_recall_curve,
+                             accuracy_score, average_precision_score)
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+
+from sklearn.datasets import load_breast_cancer
+
+data = load_breast_cancer()
+X = data.data.astype(np.float32)
+y = data.target.astype(np.int64)
+
+
+
+X_train, X_temp, y_train, y_temp = train_test_split(X, y, test_size=0.4, stratify=y, random_state=42)
+X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.5, stratify=y_temp, random_state=42)
+
+
+scaler = StandardScaler()
+X_train = scaler.fit_transform(X_train)
+X_val = scaler.transform(X_val)
+X_test = scaler.transform(X_test)
+
+X_train_t = torch.tensor(X_train, dtype=torch.float32)
+y_train_t = torch.tensor(y_train, dtype=torch.float32).view(-1, 1)  # BCEWithLogitsLoss 기대형태
+X_val_t = torch.tensor(X_val, dtype=torch.float32)
+y_val_t = torch.tensor(y_val, dtype=torch.float32).view(-1, 1)
+X_test_t = torch.tensor(X_test, dtype=torch.float32)
+y_test_t = torch.tensor(y_test, dtype=torch.float32).view(-1, 1)
+
+class NpTensorDataset(Dataset):
+    def __init__(self, X_t, y_t):
+        self.X = X_t
+        self.y = y_t
+    def __len__(self):
+        return self.X.shape[0]
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+def build_loader(X_t, y_t, batch_size=64, shuffle=True):
+    ds = NpTensorDataset(X_t, y_t)
+    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle)
+
+train_loader = build_loader(X_train_t, y_train_t, batch_size=64, shuffle=True)
+val_loader = build_loader(X_val_t, y_val_t, batch_size=256, shuffle=False)
+test_loader = build_loader(X_test_t, y_test_t, batch_size=256, shuffle=False)
+
+
+class MLP(nn.Module):
+    def __init__(self, in_dim=30, hidden1=64, hidden2=32, p_drop=0.1):
+        super().__init__()
+        self.fc1 = nn.Linear(in_dim, hidden1)
+        self.fc2 = nn.Linear(hidden1, hidden2)
+        self.fc3 = nn.Linear(hidden2, 1)
+        self.drop = nn.Dropout(p_drop)
+    def forward(self, x):
+        x = F.relu(self.fc1(x))
+        x = self.drop(x)
+        x = F.relu(self.fc2(x))
+        x = self.drop(x)
+        x = self.fc3(x)  # logits
+        return x
+
+def get_bce_loss(pos_weight=None):
+    if pos_weight is not None:
+        pw = torch.tensor([pos_weight], dtype=torch.float32)
+        return nn.BCEWithLogitsLoss(pos_weight=pw)
+    return nn.BCEWithLogitsLoss()
+
+class FocalLoss(nn.Module):
+    def __init__(self, gamma=2.0, alpha=0.25, reduction="mean"):
+        super().__init__()
+        self.gamma = gamma
+        self.alpha = alpha
+        self.reduction = reduction
+    def forward(self, logits, targets):
+        # logits: (N,1), targets: (N,1) with 0/1
+        bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        p = torch.sigmoid(logits)
+        pt = p*targets + (1-p)*(1-targets)  # if y=1 -> p, else -> 1-p
+        focal_weight = (self.alpha*targets + (1-self.alpha)*(1-targets)) * ((1-pt)**self.gamma)
+        loss = focal_weight * bce
+        if self.reduction == "mean":
+            return loss.mean()
+        elif self.reduction == "sum":
+            return loss.sum()
+        return loss
+
+def predict_proba(model, loader, device="cpu"):
+    model.eval()
+    probs = []
+    ys = []
+    with torch.no_grad():
+        for xb, yb in loader:
+            xb = xb.to(device)
+            logits = model(xb)
+            p = torch.sigmoid(logits).cpu().numpy().reshape(-1)
+            probs.append(p)
+            ys.append(yb.numpy().reshape(-1))
+    return np.concatenate(probs), np.concatenate(ys)
+
+def evaluate_threshold(y_true, y_prob, thr):
+    y_pred = (y_prob >= thr).astype(int)
+    acc = accuracy_score(y_true, y_pred)
+    prec = precision_score(y_true, y_pred, zero_division=0)
+    rec = recall_score(y_true, y_pred, zero_division=0)
+    f1 = f1_score(y_true, y_pred, zero_division=0)
+    return {"thr": thr, "acc": acc, "prec": prec, "rec": rec, "f1": f1}
+
+def sweep_threshold(y_true, y_prob, criterion="f1"):
+    # criterion: "f1" or "youden"
+    thr_list = np.linspace(0.01, 0.99, 99)
+    best = None
+    for thr in thr_list:
+        if criterion == "f1":
+            met = evaluate_threshold(y_true, y_prob, thr)
+            score = met["f1"]
+        else:
+            # Youden's J = TPR - FPR
+            y_pred = (y_prob >= thr).astype(int)
+            tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+            tpr = tp / (tp + fn) if (tp+fn)>0 else 0
+            fpr = fp / (fp + tn) if (fp+tn)>0 else 0
+            score = tpr - fpr
+            met = {"thr": thr, "tpr": tpr, "fpr": fpr, "youdenJ": score,
+                   "acc": accuracy_score(y_true, y_pred),
+                   "prec": precision_score(y_true, y_pred, zero_division=0),
+                   "rec": tpr,
+                   "f1": f1_score(y_true, y_pred, zero_division=0)}
+        if (best is None) or (score > best[0]):
+            best = (score, met)
+    return best[1]
+
+def train_one_experiment(train_loader, val_loader, loss_name="bce", pos_weight=None, focal_gamma=2.0, focal_alpha=0.25,
+                         lr=1e-3, epochs=30, device="cpu", verbose=False):
+    model = MLP()
+    model.to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    if loss_name == "bce":
+        criterion = get_bce_loss(pos_weight=pos_weight)
+    elif loss_name == "focal":
+        criterion = FocalLoss(gamma=focal_gamma, alpha=focal_alpha)
+    else:
+        raise ValueError("unknown loss")
+    criterion.to(device)
+    for ep in range(1, epochs+1):
+        model.train()
+        loss_sum = 0.0
+        n = 0
+        for xb, yb in train_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+            opt.zero_grad()
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            loss.backward()
+            opt.step()
+            loss_sum += loss.item() * xb.size(0)
+            n += xb.size(0)
+        if verbose and (ep % 5 == 0 or ep == 1):
+            train_loss = loss_sum / n
+            val_prob, val_true = predict_proba(model, val_loader, device=device)
+            val_auc = roc_auc_score(val_true, val_prob)
+            print(f"[{ep:02d}] train_loss={train_loss:.4f} val_rocauc={val_auc:.4f}")
+    # 최종 검증 예측
+    val_prob, val_true = predict_proba(model, val_loader, device=device)
+    return model, val_prob, val_true
+
+#2 data preparation
+
+def make_imbalanced_loader(X_t, y_t, minority_label=1, ratio=0.05, batch_size=64):
+    y_np = y_t.numpy().reshape(-1)
+    idx_min = np.where(y_np == minority_label)[0]
+    idx_maj = np.where(y_np != minority_label)[0]
+    n_min = max(1, int(len(idx_maj) * ratio / (1 - ratio)))  # target minority count for approx ratio
+
+    rng = np.random.default_rng(42)
+    idx_min_sel = rng.permutation(idx_min)[:n_min]
+    indices = np.concatenate([idx_min_sel, idx_maj])
+
+    rng.shuffle(indices)
+    X_sel = X_t[indices]
+    y_sel = y_t[indices]
+    return build_loader(X_sel, y_sel, batch_size=batch_size, shuffle=True)
+
+imb_loader = make_imbalanced_loader(X_train_t, y_train_t, ratio=0.05)
+
+#3 run & show def
+def run(loader, seeds=5, **kw):
+    rows = []
+    for seed in range(seeds):
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        _, prob, true = train_one_experiment(loader, val_loader, **kw)
+        m = evaluate_threshold(true, prob, 0.5)
+        rows.append([m["acc"], m["prec"], m["rec"], m["f1"], roc_auc_score(true, prob), prob[true == 1].mean()])
+    return np.mean(rows, axis=0)
+
+def show(name, r):
+    print(f"{name:<14} | 정확도 {r[0]:.3f} | 정밀도 {r[1]:.3f} | 재현율 {r[2]:.3f} | F1 {r[3]:.3f} | AUC {r[4]:.3f} | 실제 클래스 1에서의 평균 예측 확률 {r[5]:.2f}")
+
+#4 compare 3 kinds of loss
+
+    #BCE
+result_bce = run(imb_loader)
+
+    #Weighted BCE
+result_weighted_bce = run(
+    imb_loader,
+    loss_name="bce",
+    pos_weight=5.0
+)
+
+    #Focal Loss
+result_focal = run(
+    imb_loader,
+    loss_name="focal",
+    focal_gamma=2.0,
+    focal_alpha=0.75
+)
+
+    #Result Comparison
+
+  #call run & show def
+show("BCE", result_bce)
+show("Weighted BCE", result_weighted_bce)
+show("Focal Loss", result_focal)
