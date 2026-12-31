@@ -5,155 +5,53 @@
 
 import re
 
-#aspect(taste, price, service) extraction
-def extract_aspects(text):
-    aspect_words = {
-        "맛": [
-            "맛", "맛있", "맛없", "싱겁", "짜",
-            "훌륭", "고소", "바삭", "비리",
-            "끝내", "무난", "참기름", "엉망",
-            "양무침", "김치찌개", "순두부찌개",
-            "제육덮밥", "오징어덮밥", "식사류",
-            "음식", "메뉴", "카레"
-        ],
+DICTIONARY = {
+    # aspect : taste
+    **{word:"맛" for word in ["싱거","차갑","맛집","끝내","엉망"]},
 
-        "가격": [
-            "가격", "가성비", "싸", "비싸",
-            "저렴", "부담없이", "부담 없이"
-        ],
+    # aspect : price
+    **{word:"가격" for word in ["저렴","싸지","비싸","푸짐","적어","적당"]},
 
-        "서비스": [
-            "서비스", "친절", "불친절",
-            "인심", "후덕", "직원", "사장"
-        ]
+    # aspect : service(hygiene)
+    **{word:"서비스" for word in ["친절","불친절","청결","깨끗","더럽","지저분"]}, 
     }
 
-    aspects = {}
+    #pattern recognition
+PATTERN = {
+    r"맛.{0,5}?있": "맛",
+    r"맛.{0,5}?없": "맛",
 
-    for aspect, words in aspect_words.items():
-        found = [word for word in words if word in text]
+    r"나쁘.{0,5}?않": "맛",
+    r"기대.{0,5}?없": "맛",
 
-        if found:
-            aspects[aspect] = found
+    r"캬.{0,10}?가격": "가격",
+    r"인심.{0,5}?후": "가격",
 
-    return aspects
-
-#analyze sentiment(good or bad) of aspect
-def analyze_sentiment(text, aspects):
-
-    positive_words = [
-        "맛있", "훌륭", "고소", "바삭", "끝내",
-        "친절", "후덕", "인심", "저렴", "싸",
-        "가성비", "좋"
-    ]
-
-    negative_words = [
-        "맛없", "싱겁", "짜", "비리", "불친절",
-        "비싸", "엉망", "최악", "싫", "차갑"
-    ]
-
-    neutral_words = [
-        "무난", "보통", "그냥", "일반"
-    ]
-
-    # split into sentence
-    sentences = re.split(r"[.!?。]+", text)
-
-    sentiments = {}
-
-    for aspect, keywords in aspects.items():
-
-        scores = []
-
-        for sentence in sentences:
-
-            # 해당 Aspect가 등장하는 문장인지 확인
-            if not any(keyword in sentence for keyword in keywords):
-                continue
-
-            score = 0
-
-            for word in positive_words:
-                if word in sentence:
-                    score += 1
-
-            for word in negative_words:
-                if word in sentence:
-                    score -= 1
-
-            if score > 0:
-                scores.append(1)
-
-            elif score < 0:
-                scores.append(0)
-
-            elif any(word in sentence for word in neutral_words):
-                scores.append(0.5)
-
-        if scores:
-            sentiments[aspect] = round(
-                sum(scores) / len(scores), 2
-            )
-
-    return sentiments
-    
-def calculate_score(sentiments, weights):
-
-    #initialize numer/denom
-    numerator = 0
-    denominator = 0
-
-    for aspect, sentiment in sentiments.items():
-
-        #exclude not_weighted aspect elements
-        if aspect not in weights:
-            continue
-
-        numerator += weights[aspect] * sentiment
-        denominator += weights[aspect]
-
-    if denominator == 0: #no base for score calculation
-        return None
-
-    return round(numerator / denominator, 3) #weighted average
-
-def solve(text, weights):
-    aspects = extract_aspects(text)
-    sentiments = analyze_sentiment(text, aspects)
-    score = calculate_score(sentiments, weights)
-    recommendation = classify_recommendation(score)
-
-    #checking progress
-    print("추출된 Aspect:", aspects)
-    print("감성 분석:", sentiments)
-    print("추천 점수:", score)
-
-    return {
-        "aspects": aspects,
-        "sentiments": sentiments,
-        "score": score,
-        "recommendation": recommendation
-    }
-
-def classify_recommendation(score):
-
-    if score is None:
-        return "판단 불가"
-
-    elif score >= 0.6:
-        return "추천"
-
-    else:
-        return "비추천"
-
-#추천정도 계산을 위한 사용자 가중치
-weights = {
-    "맛": 0.5,
-    "가격": 0.3,
-    "서비스": 0.2
+    r"위생.{0,10}?포기": "서비스",
 }
- 
-my_tests = {
+
+def find_entities(text):
+    found = []
+    for name, kind in DICTIONARY.items():
+        
+        start = text.find(name)
+        #.find returns starting index of given str
+        #if no given str, returns -1
+        
+        while start != -1:
+            found.append((start, start + len(name), kind))
+            #[(B,O,kind)]
+            
+            start = text.find(name, start + 1)
+            #find names afterward. if no more, -1. loop ends.
+
+    for pattern, kind in PATTERN.items():
+        for match in re.finditer(pattern, text):
+            found.append((match.start(), match.end(), kind))
+
+    return sorted(found)
+
+my_text = {
     "기본": [
         ("맛있게 먹었습니다", "있음"),
         ("솔직히 무슨 메뉴 시키든 다 맛있음", "있음"),
@@ -187,34 +85,80 @@ my_tests = {
         ]
 }
 
-for ability, cases in my_tests.items():
-    results = []
+#리뷰는 일단 직접 수집한 my_text를 사용한다. 나중에 url로 다운받아서 사용할수도.
+#my_text는 "기본" 포함 4개 key를 갖고, value는 (sentence,label) 튜플값들을 갖는 리스트이다.
+#먼저 aspect 추출이 잘 되는지를 알기 위해 여기서 sentence만을 가져온다.
 
-    for text, answer in cases:
-        output = solve(text, weights)
+#review_text = list of, text data of my_text
+review_text = []
 
-        score = output["score"]
-        recommendation = output["recommendation"]
+for key in my_text.keys():
+    for i in range(len(my_text[key])):
+        review_text.append(my_text[key][i][0])
 
-        if recommendation == "판단 불가":
-            result = "판단 불가"
-        elif recommendation == "추천":
-            result = "있음"
-        else:
-            result = "없음"
+#better one by list comprehension
+#review_text = [
+#    sentence
+#    for cases in my_text.values()
+#    for sentence, label in cases]
 
-        results.append((text, result, answer))
+aspect = []
 
-    correct = sum(
-        result == answer
-        for _, result, answer in results
-    )
+print("aspect extraction")
+for s in review_text:
+    aspect.append([
+        (s[a:b],kind) for a, b, kind in find_entities(s)
+        ])  
 
-    print(f"{ability} : {correct} / {len(cases)}")
+print("(평가,측면): ",aspect)
 
-    for text, result, answer in results:
-        if result != answer:
-            print(
-                f"    틀림 | {text} | "
-                f"결과 : {result} | 정답 : {answer}"
-            )
+print("sentiment classfication")
+
+positive_words=["있","좋","적당","싸","캬"]
+negative_words=["없","싫","비싸","싱거","엉망"]
+
+def analyze_sentiment(aspect):
+    sentiments = {
+        "맛": 0,
+        "가격": 0,
+        "서비스": 0
+    }
+
+    for review in aspect:
+        for evaluation, kind in review:
+
+            if any(word in evaluation for word in positive_words):
+                sentiments[kind] += 1
+
+            elif any(word in evaluation for word in negative_words):
+                sentiments[kind] -= 1
+
+    return sentiments
+
+sentiments = analyze_sentiment(aspect)
+
+print(sentiments)
+
+USER_SETTING={
+    "맛":0.5,
+    "가격":0.3,
+    "서비스":0.2
+}
+
+def calculate_score(sentiments, weights):
+    total_score = 0
+    total_weight = 0
+
+    for kind, score in sentiments.items():
+        if score != 0:
+            total_score += score * weights[kind]
+            total_weight += weights[kind]
+
+    if total_weight == 0:
+        return None
+
+    return total_score / total_weight
+
+score = calculate_score(sentiments, USER_SETTING)
+
+print("Final score:", score)
