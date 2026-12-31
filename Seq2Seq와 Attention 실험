@@ -1,0 +1,368 @@
+#translation practice
+import os
+import time
+
+#1 data preparation
+#1-1 device selection
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print("장치 :", device, torch.cuda.get_device_name(0) if device == "cuda" else "")
+
+#1-2 train size selection
+TRAIN_PAIRS = 500_000 if device == "cuda" else 10_000
+EPOCHS = 3 if device == "cuda" else 1
+SAVE_DIR = "seq2seq_v2"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+#1-3 get raw data
+from datasets import load_dataset
+
+raw = load_dataset("shihyunlim/aihub-ko-en-everyday-expression")["train"].shuffle(seed=42)
+valid_raw = raw.select(range(5_000)) #검증
+test_raw = raw.select(range(5_000, 10_000)) #시험
+train_raw = raw.select(range(10_000, 10_000 + TRAIN_PAIRS)) #학습
+print("학습 :", len(train_raw), "/ 검증 :", len(valid_raw), "/ 테스트 :", len(test_raw))
+for i in range(3):
+    print(train_raw[i]["ko"], "→", train_raw[i]["en"])
+
+#2 tokenizer
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
+from tokenizers.trainers import BpeTrainer
+from tokenizers.pre_tokenizers import Metaspace
+from tokenizers.decoders import Metaspace as MetaspaceDecoder
+
+SPECIALS = ["[PAD]", "[UNK]", "[BOS]", "[EOS]"]
+PAD, UNK, BOS, EOS = 0, 1, 2, 3
+
+def train_bpe(texts, path, vocab_size=8000):
+    if os.path.exists(path): # 이미 만들었다면 다시 만들지 않음
+        return Tokenizer.from_file(path)
+    tok = Tokenizer(BPE(unk_token="[UNK]"))
+    tok.pre_tokenizer = Metaspace()
+    tok.decoder = MetaspaceDecoder()
+    tok.train_from_iterator(texts, BpeTrainer(vocab_size=vocab_size, special_tokens=SPECIALS))
+    tok.save(path)
+    return tok
+
+ko_tok = train_bpe(train_raw["ko"], f"{SAVE_DIR}/ko_bpe_{TRAIN_PAIRS}.json")
+en_tok = train_bpe(train_raw["en"], f"{SAVE_DIR}/en_bpe_{TRAIN_PAIRS}.json")
+for tok, text in [(ko_tok, "나는 자연어 처리를 공부한다"), (en_tok, "I study natural language processing.")]:
+    e = tok.encode(text)
+    print(e.tokens, "→", e.ids)
+
+#2-1 length standard
+MAX_LEN = 64
+
+def encode_pairs(ds):
+    ko = [e.ids[:MAX_LEN] for e in ko_tok.encode_batch(ds["ko"])]
+    en = [[BOS] + e.ids[:MAX_LEN - 2] + [EOS] for e in en_tok.encode_batch(ds["en"])]
+    return [(k, e) for k, e in zip(ko, en) if len(k) > 0] # 빈 원문은 뺍니다
+
+train_pairs, valid_pairs = encode_pairs(train_raw), encode_pairs(valid_raw)
+print("원문 번호 :", train_pairs[0][0])
+print("정답 번호 :", train_pairs[0][1])
+
+#2-2 check length distribution
+import matplotlib.pyplot as plt
+
+ko_lengths = [len(k) for k, _ in train_pairs]
+plt.figure(figsize=(6, 3))
+plt.hist(ko_lengths, bins=range(0, 65, 2))
+plt.xlabel("source length (tokens)")
+plt.ylabel("sentences")
+plt.show()
+print("평균 길이 :", round(sum(ko_lengths) / len(ko_lengths), 1))
+print("30토큰이 넘는 문장의 비율 :", round(sum(l > 30 for l in ko_lengths) / len(ko_lengths), 4))
+
+#3 make batch
+from torch.utils.data import DataLoader
+
+def pad_batch(seqs):
+    longest = max(len(s) for s in seqs)
+    return torch.tensor([s + [PAD] * (longest - len(s)) for s in seqs])
+
+def collate(batch):
+    return pad_batch([k for k, _ in batch]), pad_batch([e for _, e in batch])
+
+BATCH_SIZE = 128
+train_loader = DataLoader(train_pairs, batch_size=BATCH_SIZE, shuffle=True, collate_fn=collate)
+valid_loader = DataLoader(valid_pairs, batch_size=BATCH_SIZE, collate_fn=collate)
+
+src, tgt = next(iter(train_loader))
+print("원문 :", tuple(src.shape), "/ 정답 :", tuple(tgt.shape))
+print("원문에서 패딩의 비율 :", round((src == PAD).float().mean().item(), 2))
+
+#4 model
+class TranslationSeq2Seq(nn.Module):
+    def __init__(self, src_vocab, tgt_vocab, emb_dim=256, hidden_dim=512, dropout=0.2, use_attention=True):
+        super().__init__()
+        self.use_attention = use_attention
+        self.dropout = nn.Dropout(dropout)
+        # Encoder
+        self.src_embedding = nn.Embedding(src_vocab, emb_dim, padding_idx=PAD)
+        self.encoder = nn.LSTM(emb_dim, hidden_dim, batch_first=True)
+        # Attention
+        self.W_En = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.W_De = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.W_s = nn.Linear(hidden_dim, 1, bias=False)
+        # Decoder
+        self.tgt_embedding = nn.Embedding(tgt_vocab, emb_dim, padding_idx=PAD)
+        self.cell = nn.LSTMCell(emb_dim + hidden_dim, hidden_dim)
+        self.fc_out = nn.Linear(hidden_dim + emb_dim + hidden_dim, tgt_vocab)
+
+    def encode(self, src):
+        mask = src != PAD # 실제 단어인 자리
+        x = self.dropout(self.src_embedding(src))
+        packed = pack_padded_sequence(x, mask.sum(dim=1).cpu(), batch_first=True, enforce_sorted=False)
+        outputs, (h, c) = self.encoder(packed)
+        H, _ = pad_packed_sequence(outputs, batch_first=True, total_length=src.size(1))
+        memory = {"H": H, "enc_proj": self.W_En(H), "mask": mask, "last": h[0]}
+        return memory, (h[0], c[0])
+
+    def make_context(self, s_prev, memory):
+        if not self.use_attention:
+            return memory["last"] # 마지막 hidden state만 사용
+        score = torch.tanh(memory["enc_proj"] + self.W_De(s_prev).unsqueeze(1))
+        e = self.W_s(score).squeeze(-1)
+        e = e.masked_fill(~memory["mask"], torch.finfo(e.dtype).min) # 패딩 자리 가리기
+        alpha = torch.softmax(e, dim=-1)
+        self.last_alpha = alpha
+        return (alpha.unsqueeze(-1) * memory["H"]).sum(dim=1)
+
+    def step(self, prev_token, state, memory):
+        y = self.dropout(self.tgt_embedding(prev_token))
+        context = self.make_context(state[0], memory)
+        h, c = self.cell(torch.cat([y, context], dim=-1), state) # 입력 쪽
+        logits = self.fc_out(self.dropout(torch.cat([h, y, context], dim=-1))) # 출력 쪽
+        return logits, (h, c)
+
+    def forward(self, src, tgt_in):
+        memory, state = self.encode(src)
+        logits = []
+        for t in range(tgt_in.size(1)):
+            out, state = self.step(tgt_in[:, t], state, memory)
+            logits.append(out)
+        return torch.stack(logits, dim=1)
+
+#4-1 shape and loss check
+torch.manual_seed(0)
+model = TranslationSeq2Seq(ko_tok.get_vocab_size(), en_tok.get_vocab_size()).to(device)
+src, tgt = src.to(device), tgt.to(device)
+with torch.no_grad():
+    logits = model(src, tgt[:, :-1])
+    loss = nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt[:, 1:].reshape(-1), ignore_index=PAD)
+print("점수 :", tuple(logits.shape))
+print("손실 :", round(loss.item(), 2), "/ 8,000개 중 아무거나 고를 때 ln(8000) : 8.99")
+print(f"파라미터 수 : {sum(p.numel() for p in model.parameters()):,}")
+
+#5 train model
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+TRAIN_PAIRS = 500_000 if device == "cuda" else 10_000
+EPOCHS = 3 if device == "cuda" else 1
+SAVE_DIR = "seq2seq_v2"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+
+from datasets import load_dataset
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
+from tokenizers.trainers import BpeTrainer
+from tokenizers.pre_tokenizers import Metaspace
+from tokenizers.decoders import Metaspace as MetaspaceDecoder
+
+SPECIALS = ["[PAD]", "[UNK]", "[BOS]", "[EOS]"]
+PAD, UNK, BOS, EOS = 0, 1, 2, 3
+
+def train_bpe(texts, path, vocab_size=8000):
+    if os.path.exists(path): # 이미 만들었다면 다시 만들지 않음
+        return Tokenizer.from_file(path)
+    tok = Tokenizer(BPE(unk_token="[UNK]"))
+    tok.pre_tokenizer = Metaspace()
+    tok.decoder = MetaspaceDecoder()
+    tok.train_from_iterator(texts, BpeTrainer(vocab_size=vocab_size, special_tokens=SPECIALS))
+    tok.save(path)
+    return tok
+
+MAX_LEN = 64
+
+def encode_pairs(ds):
+    ko = [e.ids[:MAX_LEN] for e in ko_tok.encode_batch(ds["ko"])]
+    en = [[BOS] + e.ids[:MAX_LEN - 2] + [EOS] for e in en_tok.encode_batch(ds["en"])]
+    return [(k, e) for k, e in zip(ko, en) if len(k) > 0] # 빈 원문은 뺍니다
+
+if "train_pairs" not in globals():
+    raw = load_dataset("shihyunlim/aihub-ko-en-everyday-expression")["train"].shuffle(seed=42)
+    valid_raw = raw.select(range(5_000))
+    test_raw = raw.select(range(5_000, 10_000))
+    train_raw = raw.select(range(10_000, 10_000 + TRAIN_PAIRS))
+
+    ko_tok = train_bpe(train_raw["ko"], f"{SAVE_DIR}/ko_bpe_{TRAIN_PAIRS}.json")
+    en_tok = train_bpe(train_raw["en"], f"{SAVE_DIR}/en_bpe_{TRAIN_PAIRS}.json")
+    train_pairs, valid_pairs = encode_pairs(train_raw), encode_pairs(valid_raw)
+
+from torch.utils.data import DataLoader
+
+def pad_batch(seqs):
+    longest = max(len(s) for s in seqs)
+    return torch.tensor([s + [PAD] * (longest - len(s)) for s in seqs])
+
+def collate(batch):
+    return pad_batch([k for k, _ in batch]), pad_batch([e for _, e in batch])
+
+BATCH_SIZE = 128
+train_loader = DataLoader(train_pairs, batch_size=BATCH_SIZE, shuffle=True, collate_fn=collate)
+valid_loader = DataLoader(valid_pairs, batch_size=BATCH_SIZE, collate_fn=collate)
+
+class TranslationSeq2Seq(nn.Module):
+    def __init__(self, src_vocab, tgt_vocab, emb_dim=256, hidden_dim=512, dropout=0.2, use_attention=True):
+        super().__init__()
+        self.use_attention = use_attention
+        self.dropout = nn.Dropout(dropout)
+        # Encoder
+        self.src_embedding = nn.Embedding(src_vocab, emb_dim, padding_idx=PAD)
+        self.encoder = nn.LSTM(emb_dim, hidden_dim, batch_first=True)
+        # Attention
+        self.W_En = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.W_De = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.W_s = nn.Linear(hidden_dim, 1, bias=False)
+        # Decoder
+        self.tgt_embedding = nn.Embedding(tgt_vocab, emb_dim, padding_idx=PAD)
+        self.cell = nn.LSTMCell(emb_dim + hidden_dim, hidden_dim)
+        self.fc_out = nn.Linear(hidden_dim + emb_dim + hidden_dim, tgt_vocab)
+
+    def encode(self, src):
+        mask = src != PAD # 실제 단어인 자리
+        x = self.dropout(self.src_embedding(src))
+        packed = pack_padded_sequence(x, mask.sum(dim=1).cpu(), batch_first=True, enforce_sorted=False)
+        outputs, (h, c) = self.encoder(packed)
+        H, _ = pad_packed_sequence(outputs, batch_first=True, total_length=src.size(1))
+        memory = {"H": H, "enc_proj": self.W_En(H), "mask": mask, "last": h[0]}
+        return memory, (h[0], c[0])
+
+    def make_context(self, s_prev, memory):
+        if not self.use_attention:
+            return memory["last"] # 마지막 hidden state만 사용
+        score = torch.tanh(memory["enc_proj"] + self.W_De(s_prev).unsqueeze(1))
+        e = self.W_s(score).squeeze(-1)
+        e = e.masked_fill(~memory["mask"], torch.finfo(e.dtype).min) # 패딩 자리 가리기
+        alpha = torch.softmax(e, dim=-1)
+        self.last_alpha = alpha
+        return (alpha.unsqueeze(-1) * memory["H"]).sum(dim=1)
+
+    def step(self, prev_token, state, memory):
+        y = self.dropout(self.tgt_embedding(prev_token))
+        context = self.make_context(state[0], memory)
+        h, c = self.cell(torch.cat([y, context], dim=-1), state) # 입력 쪽
+        logits = self.fc_out(self.dropout(torch.cat([h, y, context], dim=-1))) # 출력 쪽
+        return logits, (h, c)
+
+    def forward(self, src, tgt_in):
+        memory, state = self.encode(src)
+        logits = []
+        for t in range(tgt_in.size(1)):
+            out, state = self.step(tgt_in[:, t], state, memory)
+            logits.append(out)
+        return torch.stack(logits, dim=1)
+
+#5-1 label smoothing
+logits = torch.tensor([[6.0, 2.0, 1.0, 0.0]]) # 0번을 강하게 예측
+target = torch.tensor([0])
+for eps in [0.0, 0.1]:
+    loss = nn.functional.cross_entropy(logits, target, label_smoothing=eps)
+    print(f"라벨 스무딩 {eps} : 손실 {loss.item():.3f}")
+
+#5-2
+criterion = nn.CrossEntropyLoss(ignore_index=PAD, label_smoothing=0.1)
+
+def run_epoch(model, loader, optimizer=None):
+    model.train(optimizer is not None)
+    total, tokens = 0.0, 0
+    for src, tgt in loader:
+        src, tgt = src.to(device), tgt.to(device)
+        tgt_in, tgt_out = tgt[:, :-1], tgt[:, 1:]
+        with torch.set_grad_enabled(optimizer is not None):
+            logits = model(src, tgt_in)
+            loss = criterion(logits.reshape(-1, logits.size(-1)), tgt_out.reshape(-1))
+        if optimizer is not None:
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+        n = (tgt_out != PAD).sum().item()
+        total, tokens = total + loss.item() * n, tokens + n
+    return total / tokens
+
+def fit(model, path, lr=1e-3):
+    config = dict(pairs=TRAIN_PAIRS, epochs=EPOCHS, lr=lr, batch=BATCH_SIZE)
+    if os.path.exists(path):
+        saved = torch.load(path, map_location=device)
+        if saved["config"] == config:
+            model.load_state_dict(saved["model"])
+            print("저장된 모델을 불러왔습니다.")
+            return saved["history"]
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    history = []
+    for epoch in range(1, EPOCHS + 1):
+        start = time.time()
+        train_loss = run_epoch(model, train_loader, optimizer)
+        valid_loss = run_epoch(model, valid_loader)
+        history.append((train_loss, valid_loss))
+        print(f"epoch {epoch} | train {train_loss:.3f} | valid {valid_loss:.3f} | {time.time() - start:.0f}초")
+    torch.save({"config": config, "model": model.state_dict(), "history": history}, path)
+    return history
+
+#5-3
+torch.manual_seed(0)
+model = TranslationSeq2Seq(ko_tok.get_vocab_size(), en_tok.get_vocab_size()).to(device)
+history = fit(model, f"{SAVE_DIR}/attention.pt")
+
+#6
+@torch.no_grad()
+def translate(model, sentence, max_len=MAX_LEN):
+    model.eval()
+    src = torch.tensor([ko_tok.encode(sentence).ids[:MAX_LEN]], device=device)
+    memory, state = model.encode(src)
+    token = torch.tensor([BOS], device=device)
+    out, alphas = [], []
+    for _ in range(max_len):
+        logits, state = model.step(token, state, memory)
+        token = logits.argmax(dim=-1)
+        if token.item() == EOS:
+            break
+        out.append(token.item())
+        if model.use_attention:
+            alphas.append(model.last_alpha[0].float().cpu())
+    return en_tok.decode(out), out, alphas
+
+#7 translation
+for s in ["나는 자연어 처리를 공부한다.", "내일 비가 오면 회의를 취소할게요.", "이 식당은 파스타가 정말 맛있어요."]:
+    print(s, "→", translate(model, s)[0])
+
+#8 test
+for i in range(5):
+    ko, en = test_raw[i]["ko"], test_raw[i]["en"]
+    print("원문 :", ko)
+    print("정답 :", en)
+    print("번역 :", translate(model, ko)[0])
+    print("-" * 40)
+
+#9 see what attention sees
+def show_attention(sentence):
+    text, out_ids, alphas = translate(model, sentence)
+    print("번역 :", text)
+    print("원문 토큰 :", list(enumerate(ko_tok.encode(sentence).tokens)))
+    print("번역 토큰 :", list(enumerate(en_tok.id_to_token(i) for i in out_ids)))
+    plt.figure(figsize=(4.5, 4.5))
+    plt.imshow(torch.stack(alphas), cmap="viridis")
+    plt.xlabel("Korean token index")
+    plt.ylabel("English token index")
+    plt.colorbar()
+    plt.show()
+
+show_attention("저는 어제 친구와 영화를 봤어요.")
