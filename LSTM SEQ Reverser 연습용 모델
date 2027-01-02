@@ -1,0 +1,168 @@
+#LSTM SEQ Reverser practice
+
+#0 preparation
+#importing modules
+import random
+import time
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import math
+
+#special tokens
+PAD, BOS, EOS, VOCAB = 10, 11, 12, 13
+
+#source = random 3 numbers
+def make_batch(batch_size, length):
+    src = torch.randint(0, VOCAB-3, (batch_size, length))
+    bos = torch.full((batch_size, 1), BOS)
+    eos = torch.full((batch_size, 1), EOS)
+    return src, torch.cat([bos, src.flip(1), eos], dim=1)
+
+#1 encoder
+class Encoder(nn.Module):
+    def __init__(self, vocab_size, emb_dim, hidden_dim):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, emb_dim)
+        self.lstm = nn.LSTM(emb_dim, hidden_dim, batch_first=True)
+
+    def forward(self, src):
+        outputs, (h, c) = self.lstm(self.embedding(src))
+        return outputs, (h[0], c[0])
+    
+#context vector = last hidden state
+enc = Encoder(VOCAB, emb_dim=32, hidden_dim=64)
+src, tgt = make_batch(batch_size=2, length=5)
+outputs, (h, c) = enc(src)
+
+print("입력 :", tuple(src.shape))
+print("outputs :", tuple(outputs.shape), "(배치, 길이, hidden)")
+print("h :", tuple(h.shape), "(배치, hidden)")
+
+#2 decoder
+class Decoder(nn.Module):
+    def __init__(self, vocab_size, emb_dim, encoder_dim, decoder_dim):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, emb_dim)
+        self.cell = nn.LSTMCell(emb_dim + encoder_dim, decoder_dim) # [앞 단어, 문맥 벡터]
+        self.fc_out = nn.Linear(decoder_dim + emb_dim + encoder_dim, vocab_size) # [s_t, 앞 단어, 문맥 벡터]
+
+        if encoder_dim == decoder_dim:
+            self.h_proj = nn.Identity()
+            self.c_proj = nn.Identity()
+        else:
+            self.h_proj = nn.Linear(encoder_dim, decoder_dim)
+            self.c_proj = nn.Linear(encoder_dim, decoder_dim)
+
+    def init_state(self, encoder_state):
+        h, c = encoder_state
+        return self.h_proj(h), self.c_proj(c)
+
+    def make_context(self, state, enc_outputs, t):
+        return enc_outputs[:, -1] # Encoder의 마지막 hidden state
+
+    def forward(self, prev_token, state, enc_outputs, t):
+        y = self.embedding(prev_token)
+        context = self.make_context(state, enc_outputs, t)
+        h, c = self.cell(torch.cat([y, context], dim=-1), state) # 입력 쪽
+        logits = self.fc_out(torch.cat([h, y, context], dim=-1)) # 출력 쪽
+        return logits, (h, c)
+
+#TEST 랜덤수열source과 정답수열target을 확인한다. 
+#요소가 5개인 수열 1개로 확인한다.
+src, tgt = make_batch(batch_size=1, length=5)
+
+print("===== 1. DATA =====")
+print("Source :", src.tolist())
+print("Target :", tgt.tolist())
+
+# Encoder
+embedded = enc.embedding(src)
+enc_outputs, encoder_state = enc(src)
+
+print("\n===== 2. ENCODER =====")
+print("Embedding :", embedded.shape)
+print("embedded input: ",embedded)
+print("Encoder outputs shape:", enc_outputs.shape)
+
+# Decoder
+dec = Decoder(VOCAB, emb_dim=32, encoder_dim=64, decoder_dim=64)
+
+state = dec.init_state(encoder_state)
+bos = src.new_full((1,), BOS)
+
+y = dec.embedding(bos)
+context = dec.make_context(state, enc_outputs, t=0)
+
+print("\n===== 3. DECODER INPUT =====")
+print("BOS :", bos.tolist())
+print("BOS embedding :", y.shape)
+print("Context :", context.shape)
+
+# LSTMCell
+cell_input = torch.cat([y, context], dim=-1)
+h, c = dec.cell(cell_input, state)
+
+print("\n===== 4. DECODER LSTM =====")
+print("LSTMCell input :", cell_input.shape)
+
+# Linear output
+fc_input = torch.cat([h, y, context], dim=-1)
+logits = dec.fc_out(fc_input)
+
+print("\n===== 5. LOGITS =====")
+print("FC input :", fc_input.shape)
+print("Logits :", logits.shape)
+print("Logits values :\n", logits) #1x13 텐서
+
+probs = torch.softmax(logits, dim=-1)
+
+print("Probabilities :", probs) #softmax를 적용한 확률분포
+print("Predicted token :", probs.argmax(dim=-1).item()) #확률이 가장 높은 토큰
+
+#3 ENC DEC 통합
+class Seq2Seq(nn.Module):
+    def __init__(self, encoder, decoder):
+        super().__init__()
+        self.encoder = encoder
+        self.decoder = decoder
+
+    def forward(self, src, tgt_in):
+        enc_outputs, encoder_state = self.encoder(src)
+        state = self.decoder.init_state(encoder_state)
+        logits = []
+        for t in range(tgt_in.size(1)):
+            out, state = self.decoder(tgt_in[:, t], state, enc_outputs, t) # 정답을 입력
+            logits.append(out)
+        return torch.stack(logits, dim=1) # (배치, 길이, 단어 수)
+
+    @torch.no_grad()
+    def generate(self, src, max_len):
+        enc_outputs, encoder_state = self.encoder(src)
+        state = self.decoder.init_state(encoder_state)
+        token = src.new_full((src.size(0),), BOS)
+        result = []
+        for t in range(max_len):
+            out, state = self.decoder(token, state, enc_outputs, t)
+            token = out.argmax(dim=-1) # 점수가 가장 높은 단어를 다음 입력으로
+            result.append(token)
+        return torch.stack(result, dim=1)
+
+#4 학습되지 않은 모델로 실제로 추론하여보기
+tgt_in = tgt[:, :-1] # 마지막(EOS)을 뺀 것
+tgt_out = tgt[:, 1:] # 처음(BOS)을 뺀 것
+
+torch.manual_seed(0)
+model = Seq2Seq(Encoder(VOCAB, 32, 128), Decoder(VOCAB, 32, 128, 128))
+src, tgt = make_batch(64, 10) #64개의 길이가 10인 수열로 추론하여보기
+logits = model(src, tgt[:, :-1])
+loss = nn.functional.cross_entropy(logits.reshape(-1, VOCAB), tgt[:, 1:].reshape(-1))
+
+print("\n===== 학습되지 않은 모델 추론=====")
+print("점수 :", tuple(logits.shape))
+print("손실 :", round(loss.item(), 3))
+print("하나로 찍을 때 손실 ln(13) :", round(math.log(VOCAB), 3))
+print("생성 결과 :", model.generate(src[:1], 10)[0].tolist())
+print(f"파라미터 수 : {sum(p.numel() for p in model.parameters()):,}")
+
+#4 모델학습은 별도의 파일에서 진행합니다.
