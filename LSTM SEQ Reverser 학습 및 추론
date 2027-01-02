@@ -1,0 +1,117 @@
+#LSTM SEQ Reverser machine learning practice
+#0 preparation
+#0-1 importing modules
+import random
+import time
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import math
+
+#0-2 special tokens
+PAD, BOS, EOS, VOCAB = 10, 11, 12, 13
+
+#0-3 device selection
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+#0-4 batch
+def make_batch(batch_size, length):
+    src = torch.randint(0, VOCAB-3, (batch_size, length))
+    bos = torch.full((batch_size, 1), BOS)
+    eos = torch.full((batch_size, 1), EOS)
+    return src, torch.cat([bos, src.flip(1), eos], dim=1)
+
+#1 model
+#1-1 Enc
+class Encoder(nn.Module):
+    def __init__(self, vocab_size, emb_dim, hidden_dim):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, emb_dim)
+        self.lstm = nn.LSTM(emb_dim, hidden_dim, batch_first=True)
+
+    def forward(self, src):
+        outputs, (h, c) = self.lstm(self.embedding(src))
+        return outputs, (h[0], c[0])
+
+#1-2 Dec
+class Decoder(nn.Module):
+    def __init__(self, vocab_size, emb_dim, encoder_dim, decoder_dim):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, emb_dim)
+        self.cell = nn.LSTMCell(emb_dim + encoder_dim, decoder_dim) # [앞 단어, 문맥 벡터]
+        self.fc_out = nn.Linear(decoder_dim + emb_dim + encoder_dim, vocab_size) # [s_t, 앞 단어, 문맥 벡터]
+
+        if encoder_dim == decoder_dim:
+            self.h_proj = nn.Identity()
+            self.c_proj = nn.Identity()
+        else:
+            self.h_proj = nn.Linear(encoder_dim, decoder_dim)
+            self.c_proj = nn.Linear(encoder_dim, decoder_dim)
+
+    def init_state(self, encoder_state):
+        h, c = encoder_state
+        return self.h_proj(h), self.c_proj(c)
+
+    def make_context(self, state, enc_outputs, t):
+        return enc_outputs[:, -1] # Encoder의 마지막 hidden state
+
+    def forward(self, prev_token, state, enc_outputs, t):
+        y = self.embedding(prev_token)
+        context = self.make_context(state, enc_outputs, t)
+        h, c = self.cell(torch.cat([y, context], dim=-1), state) # 입력 쪽
+        logits = self.fc_out(torch.cat([h, y, context], dim=-1)) # 출력 쪽
+        return logits, (h, c)
+
+#1-3 Enc + Dec = Model
+class Seq2Seq(nn.Module):
+    def __init__(self, encoder, decoder):
+        super().__init__()
+        self.encoder = encoder
+        self.decoder = decoder
+
+    def forward(self, src, tgt_in):
+        enc_outputs, encoder_state = self.encoder(src)
+        state = self.decoder.init_state(encoder_state)
+        logits = []
+        for t in range(tgt_in.size(1)):
+            out, state = self.decoder(tgt_in[:, t], state, enc_outputs, t) # 정답을 입력
+            logits.append(out)
+        return torch.stack(logits, dim=1) # (배치, 길이, 단어 수)
+
+    @torch.no_grad()
+    def generate(self, src, max_len):
+        enc_outputs, encoder_state = self.encoder(src)
+        state = self.decoder.init_state(encoder_state)
+        token = src.new_full((src.size(0),), BOS)
+        result = []
+        for t in range(max_len):
+            out, state = self.decoder(token, state, enc_outputs, t)
+            token = out.argmax(dim=-1) # 점수가 가장 높은 단어를 다음 입력으로
+            result.append(token)
+        return torch.stack(result, dim=1)
+
+#2 모델학습
+def train(model, steps=4000, max_len=20, seed=0):
+    torch.manual_seed(seed)
+    random.seed(seed)
+    model.to(device)
+    print("학습 장치", device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, 1.0, 0.05, total_iters=steps) # 학습률을 조금씩 낮춤
+    criterion = nn.CrossEntropyLoss()
+    start = time.time()
+    for step in range(1, steps + 1):
+        src, tgt = make_batch(64, random.randint(1, max_len))
+        logits = model(src, tgt[:, :-1])
+        loss = criterion(logits.reshape(-1, VOCAB), tgt[:, 1:].reshape(-1))
+        optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0) # Gradient Clipping
+        optimizer.step()
+        scheduler.step()
+        if step % 1000 == 0:
+            print(f"step {step:>4} | loss {loss.item():.3f} | {time.time() - start:.0f}초")
+
+torch.manual_seed(0)
+model = Seq2Seq(Encoder(VOCAB, 32, 128), Decoder(VOCAB, 32, 128, 128))
+train(model)
