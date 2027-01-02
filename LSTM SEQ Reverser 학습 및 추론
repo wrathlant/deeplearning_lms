@@ -115,3 +115,38 @@ def train(model, steps=4000, max_len=20, seed=0):
 torch.manual_seed(0)
 model = Seq2Seq(Encoder(VOCAB, 32, 128), Decoder(VOCAB, 32, 128, 128))
 train(model)
+
+#3 추론
+#3-1 수열 길이에 따른 성능확인
+def accuracy_by_length(model, lengths=(5, 10, 15, 20), n=500):
+    model.eval()
+    torch.manual_seed(123)
+    result = {}
+    for L in lengths:
+        src, tgt = make_batch(n, L)
+        pred = model.generate(src, L)
+        result[L] = (pred == tgt[:, 1:L + 1]).all(dim=1).float().mean().item()
+    model.train()
+    return result
+
+acc_plain = accuracy_by_length(model)
+acc_by_size = {(128, 128): acc_plain}  # 기준 모델부터 실험 결과를 모읍니다
+for L, acc in acc_plain.items():
+    print(f"길이 {L:>2} : 정확도 {acc:.3f}")
+
+#3-2 길이 18인 수열의 틀린부분 확인하기
+torch.manual_seed(7)
+src, tgt = make_batch(3, 18)
+pred = model.generate(src, 18)
+for s, p in zip(src.tolist(), pred.tolist()):
+    answer = s[::-1]
+    marks = [" ^" if a != b else "  " for a, b in zip(answer, p)]
+    print("정답 : ", end="")
+    for a in answer:
+        print(f"{a:2}", end=" ")
+    print()
+    print("예측 : ", end="")
+    for b in p:
+        print(f"{b:2}", end=" ")
+    print()
+    print("     ", " ".join(marks))
