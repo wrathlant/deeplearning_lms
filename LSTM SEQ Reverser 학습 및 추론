@@ -135,7 +135,6 @@ def train(model, steps=4000, max_len=20, seed=0):
     torch.manual_seed(seed)
     random.seed(seed)
     model.to(device)
-    print("학습 장치", device)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, 1.0, 0.05, total_iters=steps) # 학습률을 조금씩 낮춤
     criterion = nn.CrossEntropyLoss()
@@ -167,5 +166,23 @@ for mode in modes:
 for mode, model in models.items():
     print(f"\nContext mode: {mode}")
     train(model)
+
+#Context mode: input
+#step 1000 | loss 0.032 | 7초
+#step 2000 | loss 0.213 | 13초
+#step 3000 | loss 0.573 | 20초
+#step 4000 | loss 0.045 | 27초
+
+#Context mode: output
+#step 1000 | loss 0.033 | 7초
+#step 2000 | loss 0.165 | 15초
+#step 3000 | loss 0.581 | 23초
+#step 4000 | loss 0.028 | 32초
+
+#Context mode: both
+#step 1000 | loss 0.030 | 7초
+#step 2000 | loss 0.227 | 15초
+#step 3000 | loss 0.630 | 22초
+#step 4000 | loss 0.040 | 30초
 
 #3 학습된 모델 검증
