@@ -1,3 +1,5 @@
+#최신 라이브러리에선 학습API를 제공하지 않아 모듈들을 수동으로 다운그레이드해야 되는 문제가 있습니다.
+#머리가 깨질 것 같아 다른 과제를 선택하기로 했습니다.
 #translation practice
 import os
 import time
